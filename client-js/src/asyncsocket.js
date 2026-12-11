@@ -16,6 +16,10 @@ async function webSocketLoader() {
 export async function setupWebsocket(uri){
 	let webSocket = new WebSocket(uri);
 	webSocket.binaryType = "arraybuffer";
+	// Messages that arrive before wrapWebsocket sets its handler (the server may
+	// send right after the handshake) are kept here and handed over in order.
+	webSocket.earlyMessages = [];
+	webSocket.onmessage = (event) => webSocket.earlyMessages.push(event);
 	return await new Promise(function (resolve, reject) {
 		webSocket.onclose = function(){
 			reject("Closed during connection");
@@ -29,6 +33,141 @@ export async function setupWebsocket(uri){
 			resolve(webSocket)
 		};
 	});
+}
+
+// Opens a WebTransport session and returns an object that behaves like an open
+// WebSocket (binaryType "arraybuffer"), so wrapWebsocket and spidersocket work with
+// it unchanged. The messages travel on one bidirectional stream, each as a 2-byte
+// big-endian length followed by the message. The empty frame sent first makes the
+// server see the stream at once (some clients announce a stream only with data).
+// options go to new WebTransport(url, options), e.g. serverCertificateHashes;
+// options.timeout (ms, default 5000) limits the wait for the connection.
+export async function setupWebTransport(url, options = {}){
+	const { timeout = 5000, ...wtOptions } = options;
+	const transport = new WebTransport(url, wtOptions);
+	transport.closed.catch(() => {});
+	try {
+		await util.runWithTimeout(transport.ready, timeout);
+	}
+	catch (e) {
+		try { transport.close(); } catch (e2) {}
+		throw "WebTransport connection failed: " + url + (e ? " (" + e + ")" : " (timeout)");
+	}
+	const stream = await transport.createBidirectionalStream();
+	const writer = stream.writable.getWriter();
+	const reader = stream.readable.getReader();
+
+	const socket = {
+		url: url,
+		binaryType: "arraybuffer",
+		readyState: 1, // OPEN
+		onopen: () => {},
+		onclose: () => {},
+		onerror: () => {},
+		onmessage: () => {},
+		send: send,
+		close: close
+	};
+
+	function frame(bytes){
+		const f = new Uint8Array(2 + bytes.length);
+		f[0] = bytes.length >> 8;
+		f[1] = bytes.length & 0xff;
+		f.set(bytes, 2);
+		return f;
+	}
+
+	function send(message){
+		if (socket.readyState !== 1) {
+			throw new Error("WebTransport is not open");
+		}
+		const bytes = message instanceof Uint8Array ? message : new Uint8Array(message);
+		if (bytes.length > 0xffff) {
+			throw new Error("Message too large");
+		}
+		writer.write(frame(bytes)).catch(() => {});
+	}
+
+	function close(){
+		if (socket.readyState >= 2) {
+			return;
+		}
+		socket.readyState = 2; // CLOSING
+		transport.close();
+	}
+
+	// Events are dispatched as tasks, as for a WebSocket, so that handlers set
+	// right after this function returns get every message.
+	function dispatch(handler, event){
+		setTimeout(() => socket[handler](event), 0);
+	}
+
+	async function readFrames(){
+		let buffer = new Uint8Array(0);
+		try {
+			for (;;) {
+				const { value, done } = await reader.read();
+				if (done) {
+					break;
+				}
+				const joined = new Uint8Array(buffer.length + value.length);
+				joined.set(buffer);
+				joined.set(value, buffer.length);
+				buffer = joined;
+				while (buffer.length >= 2) {
+					const n = (buffer[0] << 8) | buffer[1];
+					if (buffer.length < 2 + n) {
+						break;
+					}
+					const message = buffer.slice(2, 2 + n);
+					buffer = buffer.slice(2 + n);
+					if (n > 0) {
+						dispatch("onmessage", { data: message.buffer });
+					}
+				}
+			}
+		}
+		catch (e) {
+			// the session closed; reported below
+		}
+	}
+
+	writer.write(new Uint8Array([0, 0])).catch(() => {});
+	readFrames();
+	transport.closed
+		.catch((e) => dispatch("onerror", e))
+		.finally(() => {
+			socket.readyState = 3; // CLOSED
+			dispatch("onclose", {});
+		});
+	return socket;
+}
+
+// Opens a connection by URL scheme: https:// with WebTransport, ws:// and wss://
+// with a WebSocket. Where WebTransport is missing or fails, an https:// URL falls
+// back to wss:// on the same host and path, unless options.fallback is false.
+// options.webTransport goes to setupWebTransport.
+export async function setupSocket(url, options = {}){
+	const u = new URL(url);
+	if (u.protocol !== "https:") {
+		return await setupWebsocket(url);
+	}
+	if (typeof WebTransport !== "undefined") {
+		try {
+			return await setupWebTransport(url, options.webTransport);
+		}
+		catch (e) {
+			if (options.fallback === false) {
+				throw e;
+			}
+			console.warn(e + "; trying wss://");
+		}
+	}
+	else if (options.fallback === false) {
+		throw "WebTransport is not supported here";
+	}
+	u.protocol = "wss:";
+	return await setupWebsocket(u.toString());
 }
 
 export function wrapWebsocket(webSocket){
@@ -46,6 +185,11 @@ export function wrapWebsocket(webSocket){
 	function messageEvent(event){
 		readQueue.push(new Uint8Array(event.data));
 	}
+
+	for (const event of webSocket.earlyMessages || []) {
+		messageEvent(event);
+	}
+	webSocket.earlyMessages = [];
 
 	async function receive(waitTime){
 		return (await readQueue.pull(waitTime))[0];

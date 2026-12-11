@@ -1,61 +1,222 @@
 package main
 
 import (
-	"encoding/hex"
-	"log"
-	"testing"
 	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"net"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/webtransport-go"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
+// testServer runs the spider on free ports: websockets on plain HTTP and
+// WebTransport on HTTP/3 with a self-signed certificate.
+type testServer struct {
+	wsURL, wtURL string
+	wtClient     *webtransport.Transport
+}
+
+func startServer(t *testing.T) *testServer {
+	tlsConf, err := devCertificate()
+	require.NoError(t, err)
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+
+	mm := NewMastermap(4)
+	wts := newWebTransportServer(udp.LocalAddr().String(), tlsConf)
+	mux := newMux(mm, wts)
+	wts.H3.Handler = mux
+	go wts.Serve(udp)
+	hs := httptest.NewServer(mux)
+
+	cert, err := x509.ParseCertificate(tlsConf.Certificates[0].Certificate[0])
+	require.NoError(t, err)
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	client := &webtransport.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: roots},
+		QUICConfig:      &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},
+	}
+	t.Cleanup(func() {
+		client.Close()
+		hs.Close()
+		wts.Close()
+		udp.Close()
+	})
+	return &testServer{
+		wsURL:    "ws" + strings.TrimPrefix(hs.URL, "http") + "/net",
+		wtURL:    "https://" + udp.LocalAddr().String() + "/net",
+		wtClient: client,
+	}
+}
+
+// dial connects with transport "ws" or "wt" to /net (host) or /net/<key> (client).
+func (s *testServer) dial(transport, path string) (msgConn, error) {
+	if transport == "ws" {
+		c, _, err := websocket.DefaultDialer.Dial(s.wsURL+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		ws := newWsConn(c)
+		c.SetReadLimit(0xffff) // the server's limit is for what it reads
+		return ws, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, sess, err := s.wtClient.Dial(ctx, s.wtURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	str, err := sess.OpenStream()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := str.Write([]byte{0, 0}); err != nil { // empty frame: opens the stream
+		return nil, err
+	}
+	return &wtConn{sess: sess, str: str, maxSize: 0xffff}, nil
+}
+
+func (s *testServer) mustDial(t *testing.T, transport, path string) msgConn {
+	c, err := s.dial(transport, path)
+	require.NoError(t, err)
+	return c
+}
+
+type readResult struct {
+	message []byte
+	err     error
+}
+
+// read waits up to 3 s for the next message.
+func read(t *testing.T, c msgConn) ([]byte, error) {
+	ch := make(chan readResult, 1)
+	go func() {
+		m, err := c.ReadMessage()
+		ch <- readResult{m, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.message, r.err
+	case <-time.After(3 * time.Second):
+		t.Fatal("no message within 3 s")
+		return nil, nil
+	}
+}
+
+func mustRead(t *testing.T, c msgConn) []byte {
+	m, err := read(t, c)
+	require.NoError(t, err)
+	return m
+}
+
+// newSession connects a client to the host and returns the client and its session id.
+func newSession(t *testing.T, s *testServer, host msgConn, key []byte, transport string) (msgConn, byte) {
+	client := s.mustDial(t, transport, "/"+hex.EncodeToString(key))
+	m := mustRead(t, host)
+	require.Len(t, m, 2)
+	assert.Equal(t, byte(openType), m[1], "open message")
+	return client, m[0]
+}
+
+var transportPairs = [][2]string{{"ws", "ws"}, {"wt", "wt"}, {"wt", "ws"}, {"ws", "wt"}}
+
 func TestSpider(t *testing.T) {
+	s := startServer(t)
+	for _, pair := range transportPairs {
+		hostT, clientT := pair[0], pair[1]
+		t.Run("host "+hostT+" client "+clientT, func(t *testing.T) {
+			host := s.mustDial(t, hostT, "")
+			defer host.Close()
+			key := mustRead(t, host)
+			require.Len(t, key, 4)
 
-	go main()
+			client, id := newSession(t, s, host, key, clientT)
 
-	const addr = "ws://localhost:8080/net"
+			data := []byte("Hello mr scientist")
+			require.NoError(t, client.WriteMessage(data))
+			assert.Equal(t, append([]byte{id, messageType}, data...), mustRead(t, host))
 
-	hostConn, _, err := websocket.DefaultDialer.Dial(addr, nil)
-	assert.Nil(t, err, "Got error")
-	defer hostConn.Close()
+			data2 := []byte("Hawksnumber")
+			require.NoError(t, host.WriteMessage(append([]byte{id, messageType}, data2...)))
+			assert.Equal(t, data2, mustRead(t, client))
 
-	_, message, err := hostConn.ReadMessage()
-	assert.Nil(t, err, "Got error")
-	key := hex.EncodeToString(message)
-	log.Println("Key:", key)
+			// the client closes
+			client.Close()
+			assert.Equal(t, []byte{id, closeType}, mustRead(t, host))
 
-	clientConn, _, err := websocket.DefaultDialer.Dial(addr+"/"+key, nil)
-	assert.Nil(t, err, "Got error")
-	defer clientConn.Close()
+			// the host closes a session
+			client2, id2 := newSession(t, s, host, key, clientT)
+			require.NoError(t, host.WriteMessage([]byte{id2, closeType}))
+			assert.Equal(t, []byte{id2, closeType}, mustRead(t, host))
+			_, err := read(t, client2)
+			assert.Error(t, err, "client 2 is closed")
 
-	var data = []byte("Hello mr scientist")
-	err = clientConn.WriteMessage(websocket.BinaryMessage, data)
+			// the host goes away: its clients are closed
+			client3, _ := newSession(t, s, host, key, clientT)
+			host.Close()
+			_, err = read(t, client3)
+			assert.Error(t, err, "client 3 is closed")
+		})
+	}
+}
 
-	_, message, err = hostConn.ReadMessage()
-	assert.Nil(t, err, "Got error")
-	buf := bytes.NewBuffer(message)
-	id, err := buf.ReadByte()
-	assert.Nil(t, err, "Got error")
-	cmd, err := buf.ReadByte()
-	assert.Nil(t, err, "Got error")
-	assert.Equal(t, byte(openType), cmd, "Byte do not match")
+func TestMessageSize(t *testing.T) {
+	s := startServer(t)
+	for _, tr := range []string{"ws", "wt"} {
+		t.Run(tr, func(t *testing.T) {
+			host := s.mustDial(t, tr, "")
+			defer host.Close()
+			key := mustRead(t, host)
+			client, id := newSession(t, s, host, key, tr)
 
-	_, message, err = hostConn.ReadMessage()
-	assert.Nil(t, err, "Got error")
-	assert.Equal(t, append([]byte{id, messageType}, data...), message, "Bytes do not match")
+			largest := bytes.Repeat([]byte{7}, maxMessageSize)
+			require.NoError(t, client.WriteMessage(largest))
+			assert.Equal(t, append([]byte{id, messageType}, largest...), mustRead(t, host))
 
-	var data2 = []byte("Hawksnumber")
-	err = hostConn.WriteMessage(websocket.BinaryMessage, append([]byte{id, messageType}, data2...))
+			// one byte more: the server closes the client
+			client.WriteMessage(append(largest, 8))
+			assert.Equal(t, []byte{id, closeType}, mustRead(t, host))
+			_, err := read(t, client)
+			assert.Error(t, err, "client is closed")
+		})
+	}
+}
 
-	_, message, err = clientConn.ReadMessage()
-	assert.Nil(t, err, "Got error")
-	assert.Equal(t, data2, message, "Bytes do not match")
+func TestUnknownKey(t *testing.T) {
+	s := startServer(t)
+	for _, tr := range []string{"ws", "wt"} {
+		for _, path := range []string{"/00000000", "/zz", "/"} {
+			c, err := s.dial(tr, path)
+			if err == nil {
+				// a WebTransport session may be refused only when used
+				_, err = read(t, c)
+			}
+			assert.Error(t, err, tr+" "+path)
+		}
+	}
+}
 
-	clientConn.Close()
-	_, message, err = hostConn.ReadMessage()
-	assert.Nil(t, err, "Got error")
-	assert.Equal(t, []byte{id, closeType}, message, "Bytes do not match")
+func TestEmptyFramesSkipped(t *testing.T) {
+	s := startServer(t)
+	host := s.mustDial(t, "wt", "")
+	defer host.Close()
+	key := mustRead(t, host)
+	client, id := newSession(t, s, host, key, "wt")
+	w := client.(*wtConn)
+	_, err := w.str.Write([]byte{0, 0, 0, 0, 0, 2, 'h', 'i', 0, 0})
+	require.NoError(t, err)
+	assert.Equal(t, []byte{id, messageType, 'h', 'i'}, mustRead(t, host))
 }
 
 func TestMasterMap(t *testing.T) {

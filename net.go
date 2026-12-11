@@ -10,6 +10,7 @@ import (
 	"fmt"
 
 	"github.com/gorilla/websocket"
+	"github.com/quic-go/webtransport-go"
 )
 
 const (
@@ -42,13 +43,13 @@ var upgrader = websocket.Upgrader{
 }
 
 type Host struct {
-	startClient       chan *websocket.Conn
+	startClient       chan msgConn
 	closeClientSignal chan byte
 }
 
 func newHost() *Host {
 	return &Host{
-		startClient:       make(chan *websocket.Conn),
+		startClient:       make(chan msgConn),
 		closeClientSignal: make(chan byte, 64),
 	}
 }
@@ -56,10 +57,10 @@ func newHost() *Host {
 type Client struct {
 	sendChannel chan []byte
 	closeSignal chan struct{}
-	conn        *websocket.Conn
+	conn        msgConn
 }
 
-func newClient(conn *websocket.Conn) *Client {
+func newClient(conn msgConn) *Client {
 	return &Client{
 		sendChannel: make(chan []byte, 256),
 		closeSignal: make(chan struct{}, 8),
@@ -79,7 +80,7 @@ func createMessage(id byte, cmd byte) []byte {
 	return []byte{id, cmd}
 }
 
-func writePump(conn *websocket.Conn, channel chan []byte, closeSignal chan<- struct{}, killWritePump <-chan struct{}) {
+func writePump(conn msgConn, channel chan []byte, closeSignal chan<- struct{}, killWritePump <-chan struct{}) {
 	ticker := time.NewTicker(pingPeriod)
 	defer func() {
 		closeSignal <- struct{}{}
@@ -91,36 +92,31 @@ func writePump(conn *websocket.Conn, channel chan []byte, closeSignal chan<- str
 		    return
 			
 		case message, ok := <-channel:
-			conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if !ok {
-				conn.WriteMessage(websocket.CloseMessage, []byte{})
+				conn.WriteClose()
 				return
 			}
 
-			err := conn.WriteMessage(websocket.BinaryMessage, message)
+			err := conn.WriteMessage(message)
 			if err != nil {
 				return
 			}
 
 		case <-ticker.C:
-			conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			if err := conn.Ping(); err != nil {
 				return
 			}
 		}
 	}
 }
 
-func readPump(conn *websocket.Conn, receiveChannel chan []byte, closeSignal chan<- struct{}) {
+func readPump(conn msgConn, receiveChannel chan []byte, closeSignal chan<- struct{}) {
 	defer func() {
 		closeSignal <- struct{}{}
 		close(receiveChannel)
 	}()
-	conn.SetReadLimit(maxMessageSize)
-	conn.SetReadDeadline(time.Now().Add(pongWait))
-	conn.SetPongHandler(func(string) error { conn.SetReadDeadline(time.Now().Add(pongWait)); return nil })
 	for {
-		_, message, err := conn.ReadMessage()
+		message, err := conn.ReadMessage()
 		if err != nil {
 			if !websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 				log.Printf("readPump error: %v", err)
@@ -131,7 +127,7 @@ func readPump(conn *websocket.Conn, receiveChannel chan []byte, closeSignal chan
 	}
 }
 
-func runHost(hostConn *websocket.Conn, mm *Mastermap) {
+func runHost(hostConn msgConn, mm *Mastermap) {
 	clientList := NewMastermap(1)
 	host := newHost()
 	key := mm.Register(*host)
@@ -246,8 +242,7 @@ func runClient(client *Client, hostSendChannel chan<- []byte, closeClientSignal 
 		select {
 		case <- client.closeSignal:
 			log.Println( fmt.Sprintf("Closing client socket: %x", []byte{id}) )
-			cm := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
-			err := client.conn.WriteMessage(websocket.CloseMessage, cm)
+			err := client.conn.WriteClose()
 			if  err != nil {
 				log.Printf( "Fail to send close message: %v", err )
 			}
@@ -262,8 +257,8 @@ func runClient(client *Client, hostSendChannel chan<- []byte, closeClientSignal 
 	}
 }
 
-func serveHost(mm *Mastermap, w http.ResponseWriter, r *http.Request) {
-	conn, err := upgrader.Upgrade(w, r, nil)
+func serveHost(mm *Mastermap, wts *webtransport.Server, w http.ResponseWriter, r *http.Request) {
+	conn, err := upgrade(w, r, wts)
 	if err != nil {
 		log.Println(err)
 		return
@@ -272,25 +267,27 @@ func serveHost(mm *Mastermap, w http.ResponseWriter, r *http.Request) {
 	go runHost(conn, mm)
 }
 
-func serveClient(mm *Mastermap, w http.ResponseWriter, r *http.Request) {
-	url := r.RequestURI
-	keyString := strings.Split(url, "/")[2]
+func serveClient(mm *Mastermap, wts *webtransport.Server, w http.ResponseWriter, r *http.Request) {
+	keyString := strings.Split(r.URL.Path, "/")[2]
 	key, err := hex.DecodeString(keyString)
 	if err != nil {
 		log.Println(err)
+		http.NotFound(w, r)
 		return
 	}
 	item, ok := mm.Get(key)
 	if !ok {
 		log.Println("Can not find key " + keyString)
+		http.NotFound(w, r)
 		return
 	}
 	host, ok := item.(Host)
 	if !ok {
 		log.Println("Not a Net object")
+		http.NotFound(w, r)
 		return
 	}
-	conn, err := upgrader.Upgrade(w, r, nil)
+	conn, err := upgrade(w, r, wts)
 	if err != nil {
 		log.Println(err)
 		return

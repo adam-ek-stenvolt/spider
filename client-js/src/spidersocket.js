@@ -6,7 +6,9 @@ const OPEN = 1;
 const CLOSING = 2;
 const CLOSED = 3;
 
-export async function createSpiderSocket(url, listener){
+// url: wss:// or ws:// for websockets, https:// for WebTransport (falls back to wss://).
+// options: see asyncsocket.setupSocket.
+export async function createSpiderSocket(url, listener, options = {}){
     let sessions = {}
     const messageTypeNew = 1
     const messageTypeMessage = 0
@@ -126,7 +128,7 @@ export async function createSpiderSocket(url, listener){
         closedSpiderTrigger.trigg();
     }
 
-    let hostConn = asyncsocket.wrapWebsocket(await asyncsocket.setupWebsocket(url));
+    let hostConn = asyncsocket.wrapWebsocket(await asyncsocket.setupSocket(url, options));
     let socketId = await hostConn.receive(200);
     let connUrl = url + '/' + util.ab2hex(socketId);
 

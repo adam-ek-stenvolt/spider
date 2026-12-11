@@ -46,12 +46,14 @@ var upgrader = websocket.Upgrader{
 type Host struct {
 	startClient       chan msgConn
 	closeClientSignal chan byte
+	done              chan struct{} // closed when runHost ends
 }
 
 func newHost() *Host {
 	return &Host{
 		startClient:       make(chan msgConn),
 		closeClientSignal: make(chan byte, 64),
+		done:              make(chan struct{}),
 	}
 }
 
@@ -59,6 +61,7 @@ type Client struct {
 	sendChannel chan []byte
 	closeSignal chan struct{}
 	conn        msgConn
+	done        chan struct{} // closed when runClient ends
 }
 
 func newClient(conn msgConn) *Client {
@@ -66,6 +69,16 @@ func newClient(conn msgConn) *Client {
 		sendChannel: make(chan []byte, 256),
 		closeSignal: make(chan struct{}, 8),
 		conn:        conn,
+		done:        make(chan struct{}),
+	}
+}
+
+// sendToClient queues a message for the client (nil: close after the messages
+// queued before it), unless the client has ended.
+func sendToClient(client Client, message []byte) {
+	select {
+	case client.sendChannel <- message:
+	case <-client.done:
 	}
 }
 
@@ -139,6 +152,7 @@ func runHost(hostConn msgConn, mm *Mastermap) {
 
 	defer func() {
 		mm.Unregister(key)
+		close(host.done)
 		log.Println( fmt.Sprintf("Close spider socket: %x", key ))
 		for index, item := range clientList.items {
 			id := []byte(index)[0]
@@ -147,7 +161,7 @@ func runHost(hostConn msgConn, mm *Mastermap) {
 			if !ok {
 				log.Println("Not a Client object")
 			} else {
-				client.closeSignal <- struct{}{}
+				sendToClient(client, nil) // close, after the messages queued before it
 			}
 		}
 		hostConn.Close()
@@ -167,7 +181,7 @@ func runHost(hostConn msgConn, mm *Mastermap) {
 			id := clientList.Register(*client)[0]
 			log.Println( fmt.Sprintf("New socket key: %x id: %x", key, []byte{id}) )
 			hostSendChannel <- createMessage(id, openType)
-			go runClient(client, hostSendChannel, host.closeClientSignal, id)
+			go runClient(client, hostSendChannel, host.closeClientSignal, host.done, id)
 
 		case id := <-host.closeClientSignal:
 			if (clientList.Has([]byte{id})){
@@ -212,10 +226,10 @@ func runHost(hostConn msgConn, mm *Mastermap) {
 						log.Println(err)
 						return
 					}
-					client.sendChannel <- data
+					sendToClient(client, data)
 		
 				case closeType:
-					client.sendChannel <- nil // close, after the messages queued before it
+					sendToClient(client, nil) // close, after the messages queued before it
 		
 				default:
 					log.Println( fmt.Sprintf("Unknown byte: %x", cmd) )
@@ -227,12 +241,16 @@ func runHost(hostConn msgConn, mm *Mastermap) {
 	}
 }
 
-func runClient(client *Client, hostSendChannel chan<- []byte, closeClientSignal chan<- byte, id byte) {
+func runClient(client *Client, hostSendChannel chan<- []byte, closeClientSignal chan<- byte, hostDone <-chan struct{}, id byte) {
 	killWritePump := make(chan struct{}, 1) // writePump may have returned already
 	defer func() {
-		client.conn.Close()
-		closeClientSignal <- id
 		killWritePump <- struct{}{}
+		client.conn.Close()
+		close(client.done)
+		select { // tell the host, unless it has ended
+		case closeClientSignal <- id:
+		case <-hostDone:
+		}
 	}()
 	receiveChannel := make(chan []byte, 256)
 
@@ -266,7 +284,10 @@ func runClient(client *Client, hostSendChannel chan<- []byte, closeClientSignal 
 			if !ok {
 				return
 			}
-			hostSendChannel <- createMessageWithData(id, messageType, message)
+			select {
+			case hostSendChannel <- createMessageWithData(id, messageType, message):
+			case <-hostDone:
+			}
 		}
 	}
 }
@@ -306,5 +327,9 @@ func serveClient(mm *Mastermap, wts *webtransport.Server, w http.ResponseWriter,
 		log.Println(err)
 		return
 	}
-	host.startClient <- conn
+	select {
+	case host.startClient <- conn:
+	case <-host.done:
+		conn.Close()
+	}
 }

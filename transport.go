@@ -114,6 +114,9 @@ func (w *wtConn) ReadMessage() ([]byte, error) {
 		}
 		message := make([]byte, n)
 		if _, err := io.ReadFull(w.str, message); err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF // the stream ended inside a frame
+			}
 			return nil, err
 		}
 		return message, nil

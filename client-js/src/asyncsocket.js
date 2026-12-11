@@ -157,16 +157,19 @@ export async function setupWebTransport(url, options = {}){
 // with a WebSocket. Where WebTransport is missing or fails, an https:// URL falls
 // back to wss:// on the same host and path, unless options.fallback is false.
 // options.webTransport goes to setupWebTransport.
-// Hosts (host:port) where WebTransport failed: later connections there go
-// straight to wss:// instead of waiting for WebTransport again.
-const noWebTransport = new Set();
+// Hosts (host:port) where WebTransport failed, and when: for a while, later
+// connections there go straight to wss:// instead of waiting for it again.
+const noWebTransport = new Map();
+const retryWebTransportMs = 5 * 60 * 1000;
 
 export async function setupSocket(url, options = {}){
 	const u = new URL(url);
 	if (u.protocol !== "https:") {
 		return await setupWebsocket(url);
 	}
-	if (typeof WebTransport !== "undefined" && (options.fallback === false || !noWebTransport.has(u.host))) {
+	const failedAt = noWebTransport.get(u.host);
+	const recentlyFailed = failedAt !== undefined && Date.now() - failedAt < retryWebTransportMs;
+	if (typeof WebTransport !== "undefined" && (options.fallback === false || !recentlyFailed)) {
 		try {
 			return await setupWebTransport(url, options.webTransport);
 		}
@@ -174,7 +177,7 @@ export async function setupSocket(url, options = {}){
 			if (options.fallback === false) {
 				throw e;
 			}
-			noWebTransport.add(u.host);
+			noWebTransport.set(u.host, Date.now());
 			console.warn(e + "; trying wss://");
 		}
 	}

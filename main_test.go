@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"net"
 	"net/http/httptest"
+	"runtime/pprof"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 type testServer struct {
 	wsURL, wtURL string
 	wtClient     *webtransport.Transport
+	wtUsed       bool // webtransport-go's Transport.Close panics if it never dialled
 }
 
 func startServer(t *testing.T) *testServer {
@@ -47,17 +49,20 @@ func startServer(t *testing.T) *testServer {
 		TLSClientConfig: &tls.Config{RootCAs: roots},
 		QUICConfig:      &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},
 	}
-	t.Cleanup(func() {
-		client.Close()
-		hs.Close()
-		wts.Close()
-		udp.Close()
-	})
-	return &testServer{
+	s := &testServer{
 		wsURL:    "ws" + strings.TrimPrefix(hs.URL, "http") + "/net",
 		wtURL:    "https://" + udp.LocalAddr().String() + "/net",
 		wtClient: client,
 	}
+	t.Cleanup(func() {
+		if s.wtUsed {
+			client.Close()
+		}
+		hs.Close()
+		wts.Close()
+		udp.Close()
+	})
+	return s
 }
 
 // dial connects with transport "ws" or "wt" to /net (host) or /net/<key> (client).
@@ -71,6 +76,7 @@ func (s *testServer) dial(transport, path string) (msgConn, error) {
 		c.SetReadLimit(0xffff) // the server's limit is for what it reads
 		return ws, nil
 	}
+	s.wtUsed = true
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, sess, err := s.wtClient.Dial(ctx, s.wtURL+path, nil)
@@ -197,6 +203,59 @@ func TestDataBeforeClose(t *testing.T) {
 	}
 }
 
+// relayGoroutines counts the server's relay goroutines (runHost, runClient, the pumps).
+func relayGoroutines() int {
+	var b bytes.Buffer
+	pprof.Lookup("goroutine").WriteTo(&b, 2)
+	n := 0
+	for _, g := range strings.Split(b.String(), "\n\n") {
+		// package main shows as its import path in a test binary
+		for _, f := range []string{"spider.runHost(", "spider.runClient(", "spider.writePump(", "spider.readPump("} {
+			if strings.Contains(g, f) {
+				n++
+				break
+			}
+		}
+	}
+	return n
+}
+
+// waitGoroutines polls until ok(relayGoroutines()) or the limit, and returns the count.
+func waitGoroutines(limit time.Duration, ok func(int) bool) int {
+	end := time.Now().Add(limit)
+	for {
+		n := relayGoroutines()
+		if ok(n) || time.Now().After(end) {
+			return n
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// When a host with many clients goes away, all relay goroutines end (more than 64
+// clients used to leave some blocked forever).
+func TestHostGoneManyClients(t *testing.T) {
+	s := startServer(t)
+	before := waitGoroutines(3*closeWait, func(n int) bool { return n == 0 })
+	for _, tr := range []string{"ws", "wt"} {
+		host := s.mustDial(t, tr, "")
+		key := mustRead(t, host)
+		var clients []msgConn
+		for i := 0; i < 100; i++ {
+			c, _ := newSession(t, s, host, key, tr)
+			clients = append(clients, c)
+		}
+		host.Close()
+		for _, c := range clients {
+			_, err := read(t, c)
+			assert.Error(t, err, tr+": the client is closed")
+			c.Close()
+		}
+	}
+	n := waitGoroutines(4*closeWait, func(n int) bool { return n <= before })
+	assert.LessOrEqual(t, n, before, "relay goroutines left over")
+}
+
 func TestRedirect(t *testing.T) {
 	for _, c := range [][3]string{
 		{":443", "spider.example.com", "https://spider.example.com/net?x=1"},
@@ -272,4 +331,12 @@ func TestMasterMap(t *testing.T) {
 	goggi.Unregister(goodKey)
 	_, ok = goggi.Get(goodKey)
 	assert.False(t, ok, "No item with that key")
+}
+
+func TestRelayGoroutinesCounted(t *testing.T) {
+	s := startServer(t)
+	host := s.mustDial(t, "ws", "")
+	defer host.Close()
+	mustRead(t, host)
+	assert.GreaterOrEqual(t, relayGoroutines(), 3, "runHost and its two pumps are counted")
 }

@@ -22,8 +22,8 @@ const stagingURL = "https://acme-staging-v02.api.letsencrypt.org/directory"
 
 // letsEncrypt returns a TLS configuration that gets and renews a certificate for
 // domain from Let's Encrypt (or the ACME server at acmeURL), and the handler for
-// the HTTP challenge, which also redirects other requests to https.
-func letsEncrypt(domain, email, dir, acmeURL string) (*tls.Config, http.Handler) {
+// the HTTP challenge, which also redirects other requests to https on tlsAddr.
+func letsEncrypt(domain, email, dir, acmeURL, tlsAddr string) (*tls.Config, http.Handler) {
 	m := &autocert.Manager{
 		Prompt:     autocert.AcceptTOS,
 		HostPolicy: autocert.HostWhitelist(domain),
@@ -37,7 +37,22 @@ func letsEncrypt(domain, email, dir, acmeURL string) (*tls.Config, http.Handler)
 		GetCertificate: m.GetCertificate,
 		// no "h2": websockets need HTTP/1.1; acme-tls/1 is the TLS-ALPN challenge
 		NextProtos: []string{"http/1.1", acme.ALPNProto},
-	}, m.HTTPHandler(nil)
+	}, m.HTTPHandler(redirectToHTTPS(tlsAddr))
+}
+
+// redirectToHTTPS redirects to the same host and path on https, on tlsAddr's port.
+func redirectToHTTPS(tlsAddr string) http.Handler {
+	_, port, _ := net.SplitHostPort(tlsAddr)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if port != "" && port != "443" {
+			host = net.JoinHostPort(host, port)
+		}
+		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusFound)
+	})
 }
 
 // ecdsaForTLS13 wraps autocert's GetCertificate for QUIC. autocert picks an ECDSA

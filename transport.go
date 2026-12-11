@@ -16,6 +16,10 @@ import (
 // msgConn is a message connection to a host or a client: a websocket, or a
 // WebTransport session that carries the same messages on one bidirectional stream.
 // Writes are safe from several goroutines (writePump, and runClient's close).
+// closeWait is how long runClient waits, after its close message, for the peer to
+// finish reading and close too, before it drops the connection.
+const closeWait = 2 * time.Second
+
 type msgConn interface {
 	ReadMessage() ([]byte, error)
 	WriteMessage(message []byte) error
@@ -30,8 +34,9 @@ var errTooLarge = errors.New("message too large")
 
 // gorilla/websocket allows one writer at a time, so writes take wmu.
 type wsConn struct {
-	c   *websocket.Conn
-	wmu sync.Mutex
+	c         *websocket.Conn
+	wmu       sync.Mutex
+	closeSent bool
 }
 
 func newWsConn(c *websocket.Conn) *wsConn {
@@ -63,6 +68,10 @@ func (w *wsConn) Ping() error {
 func (w *wsConn) WriteClose() error {
 	w.wmu.Lock()
 	defer w.wmu.Unlock()
+	if w.closeSent {
+		return nil
+	}
+	w.closeSent = true
 	w.c.SetWriteDeadline(time.Now().Add(writeWait))
 	return w.c.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 }
@@ -79,10 +88,11 @@ func (w *wsConn) Close() error { return w.c.Close() }
 // its first data, so without this a Go host would never get its key.)
 
 type wtConn struct {
-	sess    *webtransport.Session
-	str     *webtransport.Stream
-	maxSize int // largest message read
-	wmu     sync.Mutex
+	sess      *webtransport.Session
+	str       *webtransport.Stream
+	maxSize   int // largest message read
+	wmu       sync.Mutex
+	closeSent bool
 }
 
 func (w *wtConn) ReadMessage() ([]byte, error) {
@@ -126,7 +136,18 @@ func (w *wtConn) WriteMessage(message []byte) error {
 
 func (w *wtConn) Ping() error { return nil }
 
-func (w *wtConn) WriteClose() error { return w.sess.CloseWithError(0, "") }
+// WriteClose ends the stream after the messages already written; the peer closes
+// the session when it has read them. (Closing the session at once would discard
+// messages not yet delivered.)
+func (w *wtConn) WriteClose() error {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	if w.closeSent {
+		return nil
+	}
+	w.closeSent = true
+	return w.str.Close()
+}
 
 func (w *wtConn) Close() error { return w.sess.CloseWithError(0, "") }
 

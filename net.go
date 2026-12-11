@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -92,7 +93,7 @@ func writePump(conn msgConn, channel chan []byte, closeSignal chan<- struct{}, k
 		    return
 			
 		case message, ok := <-channel:
-			if !ok {
+			if !ok || message == nil {
 				conn.WriteClose()
 				return
 			}
@@ -118,7 +119,7 @@ func readPump(conn msgConn, receiveChannel chan []byte, closeSignal chan<- struc
 	for {
 		message, err := conn.ReadMessage()
 		if err != nil {
-			if !websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+			if err != io.EOF && !websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 				log.Printf("readPump error: %v", err)
 			}
 			return
@@ -131,7 +132,7 @@ func runHost(hostConn msgConn, mm *Mastermap) {
 	clientList := NewMastermap(1)
 	host := newHost()
 	key := mm.Register(*host)
-	killWritePump := make(chan struct{})
+	killWritePump := make(chan struct{}, 1) // writePump may have returned already
 	hostSendChannel := make(chan []byte, 256)	
 	hostReceiveChannel := make(chan []byte, 256)
 	closeHostSignal := make(chan struct{}, 8)
@@ -214,7 +215,7 @@ func runHost(hostConn msgConn, mm *Mastermap) {
 					client.sendChannel <- data
 		
 				case closeType:
-					client.closeSignal <- struct{}{}
+					client.sendChannel <- nil // close, after the messages queued before it
 		
 				default:
 					log.Println( fmt.Sprintf("Unknown byte: %x", cmd) )
@@ -227,7 +228,7 @@ func runHost(hostConn msgConn, mm *Mastermap) {
 }
 
 func runClient(client *Client, hostSendChannel chan<- []byte, closeClientSignal chan<- byte, id byte) {
-	killWritePump := make(chan struct{})
+	killWritePump := make(chan struct{}, 1) // writePump may have returned already
 	defer func() {
 		client.conn.Close()
 		closeClientSignal <- id
@@ -246,7 +247,20 @@ func runClient(client *Client, hostSendChannel chan<- []byte, closeClientSignal 
 			if  err != nil {
 				log.Printf( "Fail to send close message: %v", err )
 			}
-		    return
+			// Let the client read to the end and answer the close before the
+			// connection goes; dropping it at once can lose the last messages.
+			timer := time.NewTimer(closeWait)
+			defer timer.Stop()
+			for {
+				select {
+				case _, ok := <-receiveChannel:
+					if ok {
+						continue
+					}
+				case <-timer.C:
+				}
+				return
+			}
 
 		case message, ok := <-receiveChannel:
 			if !ok {

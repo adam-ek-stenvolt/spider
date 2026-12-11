@@ -247,6 +247,28 @@ for (const tr of transports) {
 		t.end();
 	});
 
+	test('Test message before close (' + tr.name + ')', async function (t) {
+		let hostConn = await tr.connect((tr.uri));
+		let socketId = await hostConn.receive(200);
+		let clientConn = await tr.connect((tr.uri + '/' + util.ab2hex(socketId)));
+		let m1 = await hostConn.receive(200);
+		t.ok(m1 != null, "Got new session");
+		let sessionId = m1[0];
+		let closeQueue = util.waitQueue();
+		clientConn.onclose = () => closeQueue.push("clientConn");
+		for (let i = 0; i < 5; i++) {
+			hostConn.send(new Uint8Array([sessionId, 0, i, 1, 2, 3]));
+		}
+		hostConn.send(new Uint8Array([sessionId, 2]));
+		for (let i = 0; i < 5; i++) {
+			t.arrayEqual(await clientConn.receive(1000), new Uint8Array([i, 1, 2, 3]), "Message " + i + " before the close");
+		}
+		let [closeString, closeDelay] = await closeQueue.pull(4000);
+		t.equal(closeString, "clientConn", "Then the client is closed");
+		await hostConn.close();
+		t.end();
+	});
+
 	test('Test spider socket (' + tr.name + ')', async function (t) {
 		let newSocketQueue = util.waitQueue();
 

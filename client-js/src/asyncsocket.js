@@ -53,7 +53,14 @@ export async function setupWebTransport(url, options = {}){
 		try { transport.close(); } catch (e2) {}
 		throw "WebTransport connection failed: " + url + (e ? " (" + e + ")" : " (timeout)");
 	}
-	const stream = await transport.createBidirectionalStream();
+	let stream;
+	try {
+		stream = await transport.createBidirectionalStream();
+	}
+	catch (e) {
+		try { transport.close(); } catch (e2) {}
+		throw "WebTransport stream failed: " + url + " (" + e + ")";
+	}
 	const writer = stream.writable.getWriter();
 	const reader = stream.readable.getReader();
 
@@ -130,6 +137,9 @@ export async function setupWebTransport(url, options = {}){
 		catch (e) {
 			// the session closed; reported below
 		}
+		// The server ends the stream when it closes, after its last message:
+		// everything is read, so close the session (the server waits for that).
+		close();
 	}
 
 	writer.write(new Uint8Array([0, 0])).catch(() => {});
@@ -147,12 +157,16 @@ export async function setupWebTransport(url, options = {}){
 // with a WebSocket. Where WebTransport is missing or fails, an https:// URL falls
 // back to wss:// on the same host and path, unless options.fallback is false.
 // options.webTransport goes to setupWebTransport.
+// Hosts (host:port) where WebTransport failed: later connections there go
+// straight to wss:// instead of waiting for WebTransport again.
+const noWebTransport = new Set();
+
 export async function setupSocket(url, options = {}){
 	const u = new URL(url);
 	if (u.protocol !== "https:") {
 		return await setupWebsocket(url);
 	}
-	if (typeof WebTransport !== "undefined") {
+	if (typeof WebTransport !== "undefined" && (options.fallback === false || !noWebTransport.has(u.host))) {
 		try {
 			return await setupWebTransport(url, options.webTransport);
 		}
@@ -160,6 +174,7 @@ export async function setupSocket(url, options = {}){
 			if (options.fallback === false) {
 				throw e;
 			}
+			noWebTransport.add(u.host);
 			console.warn(e + "; trying wss://");
 		}
 	}

@@ -158,9 +158,10 @@ func TestSpider(t *testing.T) {
 			// the host closes a session
 			client2, id2 := newSession(t, s, host, key, clientT)
 			require.NoError(t, host.WriteMessage([]byte{id2, closeType}))
-			assert.Equal(t, []byte{id2, closeType}, mustRead(t, host))
 			_, err := read(t, client2)
 			assert.Error(t, err, "client 2 is closed")
+			client2.Close()
+			assert.Equal(t, []byte{id2, closeType}, mustRead(t, host))
 
 			// the host goes away: its clients are closed
 			client3, _ := newSession(t, s, host, key, clientT)
@@ -168,6 +169,43 @@ func TestSpider(t *testing.T) {
 			_, err = read(t, client3)
 			assert.Error(t, err, "client 3 is closed")
 		})
+	}
+}
+
+// The host's last message before it closes a session reaches the client.
+func TestDataBeforeClose(t *testing.T) {
+	s := startServer(t)
+	for _, pair := range transportPairs {
+		hostT, clientT := pair[0], pair[1]
+		t.Run("host "+hostT+" client "+clientT, func(t *testing.T) {
+			host := s.mustDial(t, hostT, "")
+			defer host.Close()
+			key := mustRead(t, host)
+			for i := 0; i < 20; i++ {
+				client, id := newSession(t, s, host, key, clientT)
+				require.NoError(t, host.WriteMessage([]byte{id, messageType, 'h', 'i'}))
+				require.NoError(t, host.WriteMessage([]byte{id, closeType}))
+				m, err := read(t, client)
+				require.NoError(t, err, "round %d: the message before the close", i)
+				assert.Equal(t, []byte("hi"), m)
+				_, err = read(t, client)
+				assert.Error(t, err, "then the client is closed")
+				client.Close()
+				assert.Equal(t, []byte{id, closeType}, mustRead(t, host))
+			}
+		})
+	}
+}
+
+func TestRedirect(t *testing.T) {
+	for _, c := range [][3]string{
+		{":443", "spider.example.com", "https://spider.example.com/net?x=1"},
+		{":8443", "spider.example.com:80", "https://spider.example.com:8443/net?x=1"},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "http://"+c[1]+"/net?x=1", nil)
+		redirectToHTTPS(c[0]).ServeHTTP(rec, req)
+		assert.Equal(t, c[2], rec.Header().Get("Location"), c[0])
 	}
 }
 

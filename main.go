@@ -90,10 +90,10 @@ func main() {
 	case *domain != "" && *dev:
 		log.Fatal("use -domain or -dev, not both")
 	case *domain != "":
-		tlsConf, acmeHandler = letsEncrypt(*domain, *email, *certDir, *acmeURL)
 		if *tlsAddr == "" {
 			*tlsAddr = ":443"
 		}
+		tlsConf, acmeHandler = letsEncrypt(*domain, *email, *certDir, *acmeURL, *tlsAddr)
 	case *dev:
 		var err error
 		tlsConf, err = devCertificate()

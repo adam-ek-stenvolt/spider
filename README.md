@@ -24,6 +24,7 @@ On a WebTransport session the client opens one bidirectional stream; every messa
 2-byte big-endian length followed by the message, and empty frames are skipped (the client
 sends one first, so that the server sees the stream at once). To close a session the server
 ends the stream after its last message, and the client closes the session once it has read it.
+Empty messages are ignored, on both transports.
 
 ### Server modes
 

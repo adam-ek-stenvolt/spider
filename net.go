@@ -219,14 +219,11 @@ func runHost(hostConn msgConn, mm *Mastermap) {
 			}
 			switch cmd { // ToDo pause event
 				case messageType:
-					data := make([]byte, 255)
-					len, err := buf.Read(data)
-					data = data[:len]
-					if err != nil {
-						log.Println(err)
-						return
+					// all the rest is data (a 255-byte buffer cut longer data, and
+					// empty data ended the host); empty messages are ignored
+					if data := buf.Bytes(); len(data) > 0 {
+						sendToClient(client, data)
 					}
-					sendToClient(client, data)
 		
 				case closeType:
 					sendToClient(client, nil) // close, after the messages queued before it
@@ -283,6 +280,9 @@ func runClient(client *Client, hostSendChannel chan<- []byte, closeClientSignal 
 		case message, ok := <-receiveChannel:
 			if !ok {
 				return
+			}
+			if len(message) == 0 {
+				continue // empty messages are ignored, as on WebTransport
 			}
 			select {
 			case hostSendChannel <- createMessageWithData(id, messageType, message):

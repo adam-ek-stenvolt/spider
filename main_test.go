@@ -268,6 +268,31 @@ func TestRedirect(t *testing.T) {
 	}
 }
 
+// The host's messages reach the client whole, up to the size limit, and an empty
+// message is ignored (it used to cut data at 255 bytes, and to end the host).
+func TestHostMessages(t *testing.T) {
+	s := startServer(t)
+	for _, pair := range transportPairs {
+		hostT, clientT := pair[0], pair[1]
+		t.Run("host "+hostT+" client "+clientT, func(t *testing.T) {
+			host := s.mustDial(t, hostT, "")
+			defer host.Close()
+			key := mustRead(t, host)
+			client, id := newSession(t, s, host, key, clientT)
+			defer client.Close()
+
+			for _, n := range []int{255, 256, 300, maxMessageSize - 2} {
+				data := bytes.Repeat([]byte{byte(n)}, n)
+				require.NoError(t, host.WriteMessage(append([]byte{id, messageType}, data...)))
+				assert.Equal(t, data, mustRead(t, client), "%d bytes", n)
+			}
+			require.NoError(t, host.WriteMessage([]byte{id, messageType}))
+			require.NoError(t, host.WriteMessage([]byte{id, messageType, 'o', 'k'}))
+			assert.Equal(t, []byte("ok"), mustRead(t, client), "after an empty message")
+		})
+	}
+}
+
 func TestMessageSize(t *testing.T) {
 	s := startServer(t)
 	for _, tr := range []string{"ws", "wt"} {
